@@ -360,14 +360,15 @@ class WeTvBaseIE(TencentBaseIE):
         return bool(traverse_obj(self._get_cookies(f'https://{self._HOST}/'), ('vusession', 'value')))
 
     def _handle_preview_api_response(self, api_response, url, video_id, series_id):
-        if self._HOST != 'wetv.vip' or not self._is_preview_only(api_response):
+        if self._HOST != 'wetv.vip':
             return api_response
 
-        if self._refresh_login_session(video_id):
-            refreshed_response = self._get_video_api_response(
-                url, video_id, series_id, 'srt', 'hls', 'hd')
-            self._check_api_response(refreshed_response)
-            api_response = refreshed_response
+        if int_or_none(api_response.get('login')) == 0 or self._is_preview_only(api_response):
+            if self._refresh_login_session(video_id):
+                refreshed_response = self._get_video_api_response(
+                    url, video_id, series_id, 'srt', 'hls', 'hd')
+                self._check_api_response(refreshed_response)
+                api_response = refreshed_response
 
         if self._is_preview_only(api_response):
             preview = int_or_none(api_response.get('preview'))
