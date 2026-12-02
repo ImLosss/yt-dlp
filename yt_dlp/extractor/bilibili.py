@@ -51,6 +51,8 @@ class BilibiliBaseIE(InfoExtractor):
     _FORMAT_ID_RE = re.compile(r'-(\d+)\.m4s\?')
     _WBI_KEY_CACHE_TIMEOUT = 30  # exact expire timeout is unclear, use 30s for one session
     _wbi_key_cache = {}
+    # Some Bilibili CDN edges reject HTTP requests without a bounded Range
+    _HTTP_CHUNK_SIZE = 10 * 1024 * 1024
 
     @property
     def is_logged_in(self):
@@ -129,6 +131,10 @@ class BilibiliBaseIE(InfoExtractor):
                 }),
                 **parse_resolution(traverse_obj(play_info, ('quality', {format_names.get}))),
             })
+
+        for fmt in formats:
+            fmt['downloader_options'] = {'http_chunk_size': self._HTTP_CHUNK_SIZE}
+
         return formats
 
     def _get_wbi_key(self, video_id):
@@ -2240,9 +2246,10 @@ class BiliIntlBaseIE(InfoExtractor):
     def _parse_video_metadata(self, video_data):
         return {
             'title': video_data.get('title_display') or video_data.get('title'),
-            'description': video_data.get('desc'),
+            'description': video_data.get('desc') or video_data.get('description'),
             'thumbnail': video_data.get('cover'),
-            'timestamp': unified_timestamp(video_data.get('formatted_pub_date')),
+            'timestamp': unified_timestamp(
+                video_data.get('formatted_pub_date') or video_data.get('publish_time')),
             'episode_number': int_or_none(self._search_regex(
                 r'^E(\d+)(?:$| - )', video_data.get('title_display') or '', 'episode number', default=None)),
         }
@@ -2435,14 +2442,31 @@ class BiliIntlIE(BiliIntlBaseIE):
             self._search_json(r'window\.__INITIAL_(?:DATA|STATE)__\s*=', webpage, 'preload state', video_id, default={})
             or self._search_nuxt_data(webpage, video_id, '__initialState', fatal=False, traverse=None))
         video_data = traverse_obj(
-            initial_data, ('OgvVideo', 'epDetail'), ('UgcVideo', 'videoData'), ('ugc', 'archive'), expected_type=dict) or {}
+            initial_data, ('ogv', 'epDetail'), ('OgvVideo', 'epDetail'),
+            ('ugc', 'archive'), ('UgcVideo', 'videoData'), expected_type=dict) or {}
+        season_data = traverse_obj(initial_data, ('ogv', 'season'), expected_type=dict) or {}
 
         if season_id and not video_data:
-            # Non-Bstation layout, read through episode list
+            # Non-Bstation layout: the episode is usually included in the
+            # preloaded sections. Prefer that over the episodes API, which is
+            # frequently blocked by Bilibili's risk control (HTTP 412).
+            video_data = traverse_obj(initial_data, (
+                'ogv', 'sectionsList', ..., 'episodes',
+                lambda _, v: str(v.get('episode_id')) == video_id,
+            ), expected_type=dict, get_all=False) or {}
+
+        if season_id and not video_data:
             season_json = self._call_api(f'/web/v2/ogv/play/episodes?season_id={season_id}&platform=web', video_id)
             video_data = traverse_obj(season_json, (
                 'sections', ..., 'episodes', lambda _, v: str(v['episode_id']) == video_id,
             ), expected_type=dict, get_all=False)
+
+        if video_data and season_data:
+            video_data = {
+                **video_data,
+                'desc': video_data.get('desc') or season_data.get('description'),
+                'cover': video_data.get('cover') or season_data.get('horizontal_cover'),
+            }
 
         # XXX: webpage metadata may not accurate, it just used to not crash when video_data not found
         return merge_dicts(
@@ -2580,9 +2604,19 @@ class BiliIntlSeriesIE(BiliIntlBaseIE):
         'only_matching': True,
     }]
 
-    def _entries(self, series_id):
-        series_json = self._call_api(f'/web/v2/ogv/play/episodes?season_id={series_id}&platform=web', series_id)
-        for episode in traverse_obj(series_json, ('sections', ..., 'episodes', ...), expected_type=dict):
+    def _entries(self, series_id, url):
+        webpage = self._download_webpage(url, series_id, fatal=False) or ''
+        initial_data = self._search_nuxt_data(
+            webpage, series_id, '__initialState', fatal=False, traverse=None) or {}
+        episodes = traverse_obj(
+            initial_data, ('ogv', 'sectionsList', ..., 'episodes', ...), expected_type=dict)
+        if not episodes:
+            # Fall back to the API if the preloaded state is unavailable
+            series_json = self._call_api(
+                f'/web/v2/ogv/play/episodes?season_id={series_id}&platform=web', series_id)
+            episodes = traverse_obj(series_json, ('sections', ..., 'episodes', ...), expected_type=dict)
+
+        for episode in episodes:
             episode_id = str(episode['episode_id'])
             yield self.url_result(smuggle_url(
                 BiliIntlIE._make_url(episode_id, series_id),
@@ -2594,7 +2628,7 @@ class BiliIntlSeriesIE(BiliIntlBaseIE):
         series_info = self._call_api(
             f'/web/v2/ogv/play/season_info?season_id={series_id}&platform=web', series_id).get('season') or {}
         return self.playlist_result(
-            self._entries(series_id), series_id, series_info.get('title'), series_info.get('description'),
+            self._entries(series_id, url), series_id, series_info.get('title'), series_info.get('description'),
             categories=traverse_obj(series_info, ('styles', ..., 'title'), expected_type=str_or_none),
             thumbnail=url_or_none(series_info.get('horizontal_cover')), view_count=parse_count(series_info.get('view')))
 
