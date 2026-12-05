@@ -133,7 +133,14 @@ class BilibiliBaseIE(InfoExtractor):
             })
 
         for fmt in formats:
-            fmt['downloader_options'] = {'http_chunk_size': self._HTTP_CHUNK_SIZE}
+            # The Akamai CDN used by Bilibili rejects HTTP requests without a
+            # bounded Range header (and open-ended/large ranges), which makes
+            # external downloaders such as aria2c fail with HTTP 403. Force the
+            # native downloader so the bounded chunked requests below are used.
+            fmt['downloader_options'] = {
+                'http_chunk_size': self._HTTP_CHUNK_SIZE,
+                'force_native': True,
+            }
 
         return formats
 

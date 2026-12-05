@@ -89,6 +89,10 @@ def _get_suitable_downloader(info_dict, protocol, params, default):
     if (info_dict.get('section_start') or info_dict.get('section_end')) and FFmpegFD.can_download(info_dict):
         return FFmpegFD
 
+    # Extractor can force the native downloader for servers that reject external downloaders
+    if info_dict.get('downloader_options', {}).get('force_native'):
+        return PROTOCOL_MAP.get(protocol, default)
+
     info_dict['protocol'] = protocol
     downloaders = params.get('external_downloader')
     external_downloader = (
